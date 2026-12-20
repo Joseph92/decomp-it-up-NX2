@@ -869,6 +869,8 @@ void Font_Shutdown(void);
 void Texture_Init(void);
 void Texture_ApplyFilterAll(void);
 int Texture_Load(const char* name);
+void Texture_HDPrefetch(const char* entryName, const uint8_t* bytes, uint32_t size);
+void Texture_HDPrefetchDrop(void);
 /* Extra do port: tempo gasto carregando texturas desde o último estado (linhas "PERF:" no pumpy.log) */
 extern uint64_t g_perfTexUs;
 extern int g_perfTexN, g_perfTexHD;
