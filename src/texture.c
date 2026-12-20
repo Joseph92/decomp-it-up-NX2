@@ -1,6 +1,7 @@
 #include "pumpy.h"
 #include "zlibinflate.h"
 #include <ctype.h>
+#include <SDL.h>
 
 #ifndef Z_OK
 #define Z_OK 0
@@ -682,6 +683,141 @@ static int Texture_XbrzApply(uint8_t** data, int w, int h, int* hdW, int* hdH) {
     return 0;
 }
 
+/* ---- Extra do port: decodificação paralela das texturas HD ----
+ * Ao abrir um pacote (RES_Open), as imagens que têm substituta em HD/ entram numa fila e os PNG são
+ * decodificados por hilos auxiliares enquanto o jogo segue carregando. Texture_HDApply pega o resultado
+ * pronto (ou espera por ele; se ninguém começou, decodifica ele mesmo). Só a decodificação sai do hilo
+ * principal: o envio ao OpenGL continua nele. Hilos = núcleos - 1 (até 8); com 1 núcleo não há hilos e
+ * tudo fica como antes. Sem a pasta HD/ nada disso roda. PUMPY_HD_THREADS=<n> força a quantidade. */
+typedef struct HDJob {
+    char key[96];
+    int state;              /* 0 na fila, 1 decodificando, 2 pronto, 3 falhou */
+    bool discard;           /* RES_Close: libera ao terminar */
+    uint8_t* data; int w, h;
+    struct HDJob* next;
+} HDJob;
+static SDL_mutex* s_hdMx; static SDL_cond* s_hdCv;
+static HDJob* s_hdJobs;
+static int s_hdThreads = -1;
+static bool s_hdQuit;
+
+static bool Texture_LoadPNG(const char* path, uint8_t** dataOut, int* wOut, int* hOut);
+static void hdJobFree(HDJob* j) { free(j->data); free(j); }
+
+static int hdWorker(void* arg)
+{
+    (void)arg;
+    SDL_LockMutex(s_hdMx);
+    for (;;) {
+        HDJob* j = NULL;
+        while (!s_hdQuit) {
+            for (j = s_hdJobs; j && j->state != 0; j = j->next) {}
+            if (j) break;
+            SDL_CondWait(s_hdCv, s_hdMx);
+        }
+        if (s_hdQuit) break;
+        j->state = 1;
+        char p[MAX_PATH];
+        snprintf(p, sizeof(p), "%s/HD/%s.png", g_game.currentDirectory, j->key);
+        SDL_UnlockMutex(s_hdMx);
+        uint8_t* d = NULL; int w = 0, h = 0;
+        bool ok = Texture_LoadPNG(p, &d, &w, &h);
+        SDL_LockMutex(s_hdMx);
+        j->data = d; j->w = w; j->h = h; j->state = ok ? 2 : 3;
+        if (j->discard) {
+            HDJob** pp = &s_hdJobs;
+            while (*pp && *pp != j) pp = &(*pp)->next;
+            if (*pp) *pp = j->next;
+            hdJobFree(j);
+        }
+        SDL_CondBroadcast(s_hdCv);
+    }
+    SDL_UnlockMutex(s_hdMx);
+    return 0;
+}
+
+static void hdThreadsStart(void)
+{
+    if (s_hdThreads >= 0) return;
+    const char* env = getenv("PUMPY_HD_THREADS");
+    int n = env ? atoi(env) : SDL_GetCPUCount() - 1;
+    if (n > 8) n = 8;
+    if (n < 0) n = 0;
+    s_hdThreads = 0;
+    if (n > 0) {
+        s_hdMx = SDL_CreateMutex(); s_hdCv = SDL_CreateCond();
+        if (!s_hdMx || !s_hdCv) n = 0;
+    }
+    for (int i = 0; i < n; i++)
+        if (SDL_CreateThread(hdWorker, "hd_png", NULL)) s_hdThreads++;
+    Log_Print("HD: decodificação em %d hilo(s) auxiliar(es) (%d núcleos)\n", s_hdThreads, SDL_GetCPUCount());
+}
+
+/* Chamado por RES_Open para cada imagem do pacote (nome da entrada + bytes, como hdKey os veria). */
+void Texture_HDPrefetch(const char* entryName, const uint8_t* bytes, uint32_t size)
+{
+    if (!hdDirExists("HD")) return;
+    hdThreadsStart();
+    if (s_hdThreads <= 0) return;
+    const char* b = entryName;
+    for (const char* q = entryName; *q; q++) if (*q == '/' || *q == '\\') b = q + 1;
+    char name[64];
+    snprintf(name, sizeof(name), "%s", b);
+    char* dot = strrchr(name, '.');
+    if (dot) *dot = 0;
+    for (char* q = name; *q; q++) *q = (char)toupper((unsigned char)*q);
+    char key[96], p[MAX_PATH];
+    snprintf(key, sizeof(key), "%s_%08X", name, hdCrc32(bytes, size, 0));
+    snprintf(p, sizeof(p), "%s/HD/%s.png", g_game.currentDirectory, key);
+    if (GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES) return;
+    SDL_LockMutex(s_hdMx);
+    for (HDJob* j = s_hdJobs; j; j = j->next)
+        if (!strcmp(j->key, key)) { j->discard = false; SDL_UnlockMutex(s_hdMx); return; }
+    HDJob* j = (HDJob*)calloc(1, sizeof(HDJob));
+    if (j) {
+        snprintf(j->key, sizeof(j->key), "%s", key);
+        j->next = s_hdJobs; s_hdJobs = j;
+        SDL_CondSignal(s_hdCv);
+    }
+    SDL_UnlockMutex(s_hdMx);
+}
+
+/* RES_Close: o que não foi usado sai da fila (o que está sendo decodificado é liberado ao terminar). */
+void Texture_HDPrefetchDrop(void)
+{
+    if (s_hdThreads <= 0) return;
+    SDL_LockMutex(s_hdMx);
+    for (HDJob* j = s_hdJobs; j; j = j->next) j->discard = true;
+    HDJob** pp = &s_hdJobs;
+    while (*pp) {
+        HDJob* j = *pp;
+        if (j->state != 1) { *pp = j->next; hdJobFree(j); } else pp = &j->next;
+    }
+    SDL_UnlockMutex(s_hdMx);
+}
+
+/* Resultado de um pedido já feito: 1 pronto (dados passam ao chamador), 0 não havia pedido, -1 falhou. */
+static int hdTake(const char* key, uint8_t** d, int* w, int* h)
+{
+    if (s_hdThreads <= 0) return 0;
+    SDL_LockMutex(s_hdMx);
+    HDJob** pp = &s_hdJobs;
+    while (*pp && strcmp((*pp)->key, key)) pp = &(*pp)->next;
+    HDJob* j = *pp;
+    if (!j) { SDL_UnlockMutex(s_hdMx); return 0; }
+    if (j->state == 0) { *pp = j->next; SDL_UnlockMutex(s_hdMx); hdJobFree(j); return 0; } /* decodifica aqui */
+    while (j->state == 1) SDL_CondWait(s_hdCv, s_hdMx);
+    pp = &s_hdJobs;
+    while (*pp != j) pp = &(*pp)->next;
+    *pp = j->next;
+    SDL_UnlockMutex(s_hdMx);
+    int r = j->state == 2 ? 1 : -1;
+    if (r == 1) { *d = j->data; *w = j->w; *h = j->h; j->data = NULL; }
+    hdJobFree(j);
+    return r;
+}
+
+extern uint64_t g_perfHdPngUs;
 static int Texture_HDApply(const char* path, uint8_t** data, int w, int h, int* hdW, int* hdH) {
     *hdW = w; *hdH = h;
     bool dump = hdDirExists("HD_DUMP"), hd = hdDirExists("HD");
@@ -697,7 +833,11 @@ static int Texture_HDApply(const char* path, uint8_t** data, int w, int h, int* 
     if (GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES) return Texture_XbrzApply(data, w, h, hdW, hdH);
     uint8_t* hdData = NULL;
     int nw = 0, nh = 0;
-    if (!Texture_LoadPNG(p, &hdData, &nw, &nh)) return Texture_XbrzApply(data, w, h, hdW, hdH);
+    uint64_t t0 = SDL_GetPerformanceCounter();
+    int pre = hdTake(key, &hdData, &nw, &nh);
+    bool okPng = pre == 1 || (pre == 0 && Texture_LoadPNG(p, &hdData, &nw, &nh));
+    g_perfHdPngUs += (SDL_GetPerformanceCounter() - t0) * 1000000ull / SDL_GetPerformanceFrequency();
+    if (!okPng) return Texture_XbrzApply(data, w, h, hdW, hdH);
     if (nw < w || nh < h || nw % w || nh % h || nw / w != nh / h) {
         Log_Print("HD: '%s' ignorada: %dx%d não é múltiplo inteiro de %dx%d\n", key, nw, nh, w, h);
         free(hdData);
@@ -710,13 +850,61 @@ static int Texture_HDApply(const char* path, uint8_t** data, int w, int h, int* 
 }
 
 /* Textura HD: mipmaps para reduzir sem serrilhado quando a janela é menor que a HD. */
-static void Texture_HDMipmaps(uint8_t* data, int w, int h) {
-    gluBuild2DMipmaps(GL_TEXTURE_2D, GL_RGBA, w, h, GL_RGBA, GL_UNSIGNED_BYTE, data);
+uint64_t g_perfHdPngUs = 0, g_perfHdMipUs = 0;
+
+#ifndef APIENTRY
+#define APIENTRY
+#endif
+typedef void (APIENTRY *PFN_GenMip)(GLenum);
+
+/* gluBuild2DMipmaps reamostra cada nível na CPU (e ainda reescala para potência de 2):
+ * com centenas de texturas 3x a entrada no World Max passava de 0,3 s para ~4 s.
+ * glGenerateMipmap (GL 3.0 / ARB_framebuffer_object / EXT_framebuffer_object) faz o mesmo
+ * na GPU sobre o nível 0 já enviado por Texture_CreateGL (a textura ainda está ligada). */
+/* Escala da janela em relação aos 480 px lógicos (altura real desenhável / 480). */
+static float hdWindowScale(void) {
+    int cw = 0, ch = 0;
+    SDL_Window* win = SDL_GL_GetCurrentWindow();
+    if (win) SDL_GL_GetDrawableSize(win, &cw, &ch);
+    return ch > 0 ? (float)ch / 480.0f : 1.0f;
+}
+
+static void Texture_HDMipmaps(uint8_t* data, int w, int h, int logicalW) {
+    /* Se a janela já é tão grande quanto a textura HD (ex.: HD 3x numa janela de 1440 px de altura), ela é
+     * desenhada no tamanho natural e os mipmaps quase não são usados: pular economiza ~1/3 da carga.
+     * Com janela menor eles continuam, para reduzir sem serrilhado. */
+    if (logicalW > 0 && hdWindowScale() >= (float)w / (float)logicalW) return;
+    static PFN_GenMip genMip = NULL;
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        genMip = (PFN_GenMip)SDL_GL_GetProcAddress("glGenerateMipmap");
+        if (!genMip) genMip = (PFN_GenMip)SDL_GL_GetProcAddress("glGenerateMipmapEXT");
+        Log_Print("HD: mipmaps via %s\n", genMip ? "glGenerateMipmap (GPU)" : "gluBuild2DMipmaps (CPU)");
+    }
+    uint64_t t0 = SDL_GetPerformanceCounter();
+    if (genMip) genMip(GL_TEXTURE_2D);
+    else gluBuild2DMipmaps(GL_TEXTURE_2D, GL_RGBA, w, h, GL_RGBA, GL_UNSIGNED_BYTE, data);
+    g_perfHdMipUs += (SDL_GetPerformanceCounter() - t0) * 1000000ull / SDL_GetPerformanceFrequency();
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
                     g_game.gfxTexFilter ? GL_NEAREST_MIPMAP_NEAREST : GL_LINEAR_MIPMAP_LINEAR);
 }
 
+uint64_t g_perfTexUs = 0;
+int g_perfTexN = 0, g_perfTexHD = 0;
+
+static int Texture_LoadImpl(const char* name);
+
+/* Mede cada carga (decodificação + HD + envio ao GL) para o resumo "PERF:" de Game_ChangeState. */
 int Texture_Load(const char* name) {
+    uint64_t t0 = SDL_GetPerformanceCounter();
+    int idx = Texture_LoadImpl(name);
+    g_perfTexUs += (SDL_GetPerformanceCounter() - t0) * 1000000ull / SDL_GetPerformanceFrequency();
+    if (idx >= 0) { g_perfTexN++; if (g_game.textures[idx].hd) g_perfTexHD++; }
+    return idx;
+}
+
+static int Texture_LoadImpl(const char* name) {
     int idx = Texture_FindFree();
     if (idx < 0) return -1;
 
@@ -739,7 +927,7 @@ int Texture_Load(const char* name) {
 
     Texture* t = &g_game.textures[idx];
     t->id = Texture_CreateGL(data, hdW, hdH);
-    if (isHD) Texture_HDMipmaps(data, hdW, hdH);
+    if (isHD) Texture_HDMipmaps(data, hdW, hdH, w);
     t->hd = isHD;
     t->width = w;      /* lógico, mesmo com HD */
     t->height = h;
@@ -815,7 +1003,7 @@ int Texture_LoadFromMemoryColorKey(const uint8_t* buf, uint32_t bufSize, const c
 
     Texture* t = &g_game.textures[idx];
     t->id = Texture_CreateGL(data, hdW, hdH);
-    if (isHD) Texture_HDMipmaps(data, hdW, hdH);
+    if (isHD) Texture_HDMipmaps(data, hdW, hdH, w);
     t->hd = isHD;
     t->width = w;      /* lógico, mesmo com HD */
     t->height = h;

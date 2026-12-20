@@ -316,6 +316,27 @@ static FILE* res_fopen_case_insensitive(const char* path) {
 static struct { const void* arc; int idx; int tex; } s_texCache[TEXCACHE_MAX];
 static int s_texCacheN;
 
+/* Extra do port: adianta a decodificação das texturas HD do pacote recém-aberto (ver Texture_HDPrefetch). */
+static void res_hd_prefetch(RESArchive* res)
+{
+    for (int i = 0; i < res->fileCount; i++) {
+        const char* n = res->longNames ? res->longNames[i] : res->entries[i].name;
+        int l = n ? (int)strlen(n) : 0;
+        if (l < 4) continue;
+        const char* e = n + l - 4;
+        if (_stricmp(e, ".dds") && _stricmp(e, ".png") && _stricmp(e, ".tga")) continue;
+        RESEntry* en = &res->entries[i];
+        if (en->offset + en->size > res->fileSize || en->size == 0) continue;
+        if (res->isPack) { Texture_HDPrefetch(n, res->data + en->offset, en->size); continue; }
+        uint8_t* b = (uint8_t*)malloc(en->size);
+        if (!b) continue;
+        memcpy(b, res->data + en->offset, en->size);
+        res_xor_decrypt(b, en->size);
+        Texture_HDPrefetch(n, b, en->size);
+        free(b);
+    }
+}
+
 bool RES_Open(const char* path) {
     if (g_resArchive) RES_Close();
     s_texCacheN = 0;
@@ -352,6 +373,7 @@ bool RES_Open(const char* path) {
             free(res->data); free(res->entries); free(res); return false;
         }
         g_resArchive = res;
+        res_hd_prefetch(res);
         Log_Print("RESPACK: opened '%s' (%d files, %u bytes)\n", path, res->fileCount, res->fileSize);
         return true;
     }
@@ -380,6 +402,7 @@ bool RES_Open(const char* path) {
     }
 
     g_resArchive = res;
+    res_hd_prefetch(res);
     Log_Print("RES: opened '%s' (%d files, %u bytes)\n", path, res->fileCount, res->fileSize);
     return true;
 }
@@ -423,6 +446,7 @@ uint8_t* RES_ReadAlloc(int index) {
 
 void RES_Close(void) {
     if (g_resArchive) {
+        Texture_HDPrefetchDrop();
         free(g_resArchive->data);
         free(g_resArchive->entries);
         free(g_resArchive->longNames);

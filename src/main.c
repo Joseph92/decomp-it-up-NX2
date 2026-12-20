@@ -207,6 +207,14 @@ void Game_ResetAllCheats(void) {
 }
 
 void Game_ChangeState(GameState newState) {
+    /* Extra do port: resumo das texturas carregadas durante o estado que termina */
+    static uint64_t s_stateStart = 0;
+    uint64_t now = SDL_GetPerformanceCounter(), freq = SDL_GetPerformanceFrequency();
+    if (s_stateStart)
+        Log_Print("PERF: %s: %d texturas (%d HD) em %.1f ms (PNG HD %.1f ms, mipmaps %.1f ms); estado durou %.1f s\n",
+                  State_ToString(g_game.state), g_perfTexN, g_perfTexHD, g_perfTexUs / 1000.0,
+                  g_perfHdPngUs / 1000.0, g_perfHdMipUs / 1000.0, (double)(now - s_stateStart) / (double)freq);
+    g_perfTexUs = 0; g_perfTexN = 0; g_perfTexHD = 0; g_perfHdPngUs = 0; g_perfHdMipUs = 0;
     Log_Print("State: %s -> %s\n",
               State_ToString(g_game.state), State_ToString(newState));
     g_game.state = newState;
@@ -215,7 +223,11 @@ void Game_ChangeState(GameState newState) {
     g_game.confirmActive = false;
     g_game.confirmTimer = 0;
     Render_SetGlobalColor(0, 0, 0, 0);
+    uint64_t t0 = SDL_GetPerformanceCounter();
     LoadBGAForState(newState);
+    Log_Print("PERF: BGA de %s carregado em %.1f ms\n", State_ToString(newState),
+              (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)freq);
+    s_stateStart = SDL_GetPerformanceCounter();
 }
 
 /* Extra do port (ferramenta, tools/import_old_data.py): PUMPY_BGACAP=<arquivo de tarefas>.

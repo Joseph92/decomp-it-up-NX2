@@ -66,7 +66,7 @@ typedef void* LPDIRECTSOUNDBUFFER;
 #define WINDOW_DEFAULT_H 768
 
 #define MAX_TEXTURES 2048
-#define MAX_SOUNDS 64
+#define MAX_SOUNDS 256   /* era 64: com Arcade + World Max na mesma sessão o pool enchia e os sons seguintes ficavam mudos */
 #define MAX_BGA_PICS 50
 #define MAX_BGA_EVENTS 6000
 #define MAX_SPR_TILES 4096
@@ -869,6 +869,12 @@ void Font_Shutdown(void);
 void Texture_Init(void);
 void Texture_ApplyFilterAll(void);
 int Texture_Load(const char* name);
+void Texture_HDPrefetch(const char* entryName, const uint8_t* bytes, uint32_t size);
+void Texture_HDPrefetchDrop(void);
+/* Extra do port: tempo gasto carregando texturas desde o último estado (linhas "PERF:" no pumpy.log) */
+extern uint64_t g_perfTexUs;
+extern int g_perfTexN, g_perfTexHD;
+extern uint64_t g_perfHdPngUs, g_perfHdMipUs;
 int Texture_LoadFromMemory(const uint8_t* buf, uint32_t bufSize, const char* debugName);
 int Texture_LoadFromMemoryColorKey(const uint8_t* buf, uint32_t bufSize, const char* debugName);
 void Texture_Unload(int id);
