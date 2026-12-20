@@ -211,9 +211,10 @@ void Game_ChangeState(GameState newState) {
     static uint64_t s_stateStart = 0;
     uint64_t now = SDL_GetPerformanceCounter(), freq = SDL_GetPerformanceFrequency();
     if (s_stateStart)
-        Log_Print("PERF: %s: %d texturas (%d HD) em %.1f ms; estado durou %.1f s\n", State_ToString(g_game.state),
-                  g_perfTexN, g_perfTexHD, g_perfTexUs / 1000.0, (double)(now - s_stateStart) / (double)freq);
-    g_perfTexUs = 0; g_perfTexN = 0; g_perfTexHD = 0;
+        Log_Print("PERF: %s: %d texturas (%d HD) em %.1f ms (PNG HD %.1f ms, mipmaps %.1f ms); estado durou %.1f s\n",
+                  State_ToString(g_game.state), g_perfTexN, g_perfTexHD, g_perfTexUs / 1000.0,
+                  g_perfHdPngUs / 1000.0, g_perfHdMipUs / 1000.0, (double)(now - s_stateStart) / (double)freq);
+    g_perfTexUs = 0; g_perfTexN = 0; g_perfTexHD = 0; g_perfHdPngUs = 0; g_perfHdMipUs = 0;
     Log_Print("State: %s -> %s\n",
               State_ToString(g_game.state), State_ToString(newState));
     g_game.state = newState;

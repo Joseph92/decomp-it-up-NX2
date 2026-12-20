@@ -683,6 +683,7 @@ static int Texture_XbrzApply(uint8_t** data, int w, int h, int* hdW, int* hdH) {
     return 0;
 }
 
+extern uint64_t g_perfHdPngUs;
 static int Texture_HDApply(const char* path, uint8_t** data, int w, int h, int* hdW, int* hdH) {
     *hdW = w; *hdH = h;
     bool dump = hdDirExists("HD_DUMP"), hd = hdDirExists("HD");
@@ -698,7 +699,10 @@ static int Texture_HDApply(const char* path, uint8_t** data, int w, int h, int* 
     if (GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES) return Texture_XbrzApply(data, w, h, hdW, hdH);
     uint8_t* hdData = NULL;
     int nw = 0, nh = 0;
-    if (!Texture_LoadPNG(p, &hdData, &nw, &nh)) return Texture_XbrzApply(data, w, h, hdW, hdH);
+    uint64_t t0 = SDL_GetPerformanceCounter();
+    bool okPng = Texture_LoadPNG(p, &hdData, &nw, &nh);
+    g_perfHdPngUs += (SDL_GetPerformanceCounter() - t0) * 1000000ull / SDL_GetPerformanceFrequency();
+    if (!okPng) return Texture_XbrzApply(data, w, h, hdW, hdH);
     if (nw < w || nh < h || nw % w || nh % h || nw / w != nh / h) {
         Log_Print("HD: '%s' ignorada: %dx%d não é múltiplo inteiro de %dx%d\n", key, nw, nh, w, h);
         free(hdData);
@@ -711,8 +715,30 @@ static int Texture_HDApply(const char* path, uint8_t** data, int w, int h, int* 
 }
 
 /* Textura HD: mipmaps para reduzir sem serrilhado quando a janela é menor que a HD. */
+uint64_t g_perfHdPngUs = 0, g_perfHdMipUs = 0;
+
+#ifndef APIENTRY
+#define APIENTRY
+#endif
+typedef void (APIENTRY *PFN_GenMip)(GLenum);
+
+/* gluBuild2DMipmaps reamostra cada nível na CPU (e ainda reescala para potência de 2):
+ * com centenas de texturas 3x a entrada no World Max passava de 0,3 s para ~4 s.
+ * glGenerateMipmap (GL 3.0 / ARB_framebuffer_object / EXT_framebuffer_object) faz o mesmo
+ * na GPU sobre o nível 0 já enviado por Texture_CreateGL (a textura ainda está ligada). */
 static void Texture_HDMipmaps(uint8_t* data, int w, int h) {
-    gluBuild2DMipmaps(GL_TEXTURE_2D, GL_RGBA, w, h, GL_RGBA, GL_UNSIGNED_BYTE, data);
+    static PFN_GenMip genMip = NULL;
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        genMip = (PFN_GenMip)SDL_GL_GetProcAddress("glGenerateMipmap");
+        if (!genMip) genMip = (PFN_GenMip)SDL_GL_GetProcAddress("glGenerateMipmapEXT");
+        Log_Print("HD: mipmaps via %s\n", genMip ? "glGenerateMipmap (GPU)" : "gluBuild2DMipmaps (CPU)");
+    }
+    uint64_t t0 = SDL_GetPerformanceCounter();
+    if (genMip) genMip(GL_TEXTURE_2D);
+    else gluBuild2DMipmaps(GL_TEXTURE_2D, GL_RGBA, w, h, GL_RGBA, GL_UNSIGNED_BYTE, data);
+    g_perfHdMipUs += (SDL_GetPerformanceCounter() - t0) * 1000000ull / SDL_GetPerformanceFrequency();
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
                     g_game.gfxTexFilter ? GL_NEAREST_MIPMAP_NEAREST : GL_LINEAR_MIPMAP_LINEAR);
 }
