@@ -861,7 +861,19 @@ typedef void (APIENTRY *PFN_GenMip)(GLenum);
  * com centenas de texturas 3x a entrada no World Max passava de 0,3 s para ~4 s.
  * glGenerateMipmap (GL 3.0 / ARB_framebuffer_object / EXT_framebuffer_object) faz o mesmo
  * na GPU sobre o nível 0 já enviado por Texture_CreateGL (a textura ainda está ligada). */
-static void Texture_HDMipmaps(uint8_t* data, int w, int h) {
+/* Escala da janela em relação aos 480 px lógicos (altura real desenhável / 480). */
+static float hdWindowScale(void) {
+    int cw = 0, ch = 0;
+    SDL_Window* win = SDL_GL_GetCurrentWindow();
+    if (win) SDL_GL_GetDrawableSize(win, &cw, &ch);
+    return ch > 0 ? (float)ch / 480.0f : 1.0f;
+}
+
+static void Texture_HDMipmaps(uint8_t* data, int w, int h, int logicalW) {
+    /* Se a janela já é tão grande quanto a textura HD (ex.: HD 3x numa janela de 1440 px de altura), ela é
+     * desenhada no tamanho natural e os mipmaps quase não são usados: pular economiza ~1/3 da carga.
+     * Com janela menor eles continuam, para reduzir sem serrilhado. */
+    if (logicalW > 0 && hdWindowScale() >= (float)w / (float)logicalW) return;
     static PFN_GenMip genMip = NULL;
     static int tried = 0;
     if (!tried) {
@@ -915,7 +927,7 @@ static int Texture_LoadImpl(const char* name) {
 
     Texture* t = &g_game.textures[idx];
     t->id = Texture_CreateGL(data, hdW, hdH);
-    if (isHD) Texture_HDMipmaps(data, hdW, hdH);
+    if (isHD) Texture_HDMipmaps(data, hdW, hdH, w);
     t->hd = isHD;
     t->width = w;      /* lógico, mesmo com HD */
     t->height = h;
@@ -991,7 +1003,7 @@ int Texture_LoadFromMemoryColorKey(const uint8_t* buf, uint32_t bufSize, const c
 
     Texture* t = &g_game.textures[idx];
     t->id = Texture_CreateGL(data, hdW, hdH);
-    if (isHD) Texture_HDMipmaps(data, hdW, hdH);
+    if (isHD) Texture_HDMipmaps(data, hdW, hdH, w);
     t->hd = isHD;
     t->width = w;      /* lógico, mesmo com HD */
     t->height = h;
