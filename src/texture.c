@@ -1,6 +1,7 @@
 #include "pumpy.h"
 #include "zlibinflate.h"
 #include <ctype.h>
+#include <SDL.h>
 
 #ifndef Z_OK
 #define Z_OK 0
@@ -716,7 +717,21 @@ static void Texture_HDMipmaps(uint8_t* data, int w, int h) {
                     g_game.gfxTexFilter ? GL_NEAREST_MIPMAP_NEAREST : GL_LINEAR_MIPMAP_LINEAR);
 }
 
+uint64_t g_perfTexUs = 0;
+int g_perfTexN = 0, g_perfTexHD = 0;
+
+static int Texture_LoadImpl(const char* name);
+
+/* Mede cada carga (decodificação + HD + envio ao GL) para o resumo "PERF:" de Game_ChangeState. */
 int Texture_Load(const char* name) {
+    uint64_t t0 = SDL_GetPerformanceCounter();
+    int idx = Texture_LoadImpl(name);
+    g_perfTexUs += (SDL_GetPerformanceCounter() - t0) * 1000000ull / SDL_GetPerformanceFrequency();
+    if (idx >= 0) { g_perfTexN++; if (g_game.textures[idx].hd) g_perfTexHD++; }
+    return idx;
+}
+
+static int Texture_LoadImpl(const char* name) {
     int idx = Texture_FindFree();
     if (idx < 0) return -1;
 

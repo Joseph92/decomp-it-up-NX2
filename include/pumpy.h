@@ -869,6 +869,9 @@ void Font_Shutdown(void);
 void Texture_Init(void);
 void Texture_ApplyFilterAll(void);
 int Texture_Load(const char* name);
+/* Extra do port: tempo gasto carregando texturas desde o último estado (linhas "PERF:" no pumpy.log) */
+extern uint64_t g_perfTexUs;
+extern int g_perfTexN, g_perfTexHD;
 int Texture_LoadFromMemory(const uint8_t* buf, uint32_t bufSize, const char* debugName);
 int Texture_LoadFromMemoryColorKey(const uint8_t* buf, uint32_t bufSize, const char* debugName);
 void Texture_Unload(int id);
