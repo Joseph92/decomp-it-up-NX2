@@ -17,6 +17,7 @@
 #include "nx2_mission.h"
 #include "movie.h"
 
+#include <SDL.h>
 #include <ctype.h>
 #include <math.h>
 #include <stdlib.h>
@@ -150,11 +151,25 @@ static int utf8Next(const unsigned char** pp)
     return c;
 }
 
+/* Extra do port: o texto é rasterizado em S vezes o tamanho lógico (S = altura real da janela / 480,
+ * arredondada para cima, até 4) e desenhado no mesmo quadro lógico de antes. O layout (avanços, largura,
+ * altura) continua calculado no tamanho original, então posições e rolagem não mudam; só a nitidez. */
+static int wtextSuper(void)
+{
+    int cw = 0, ch = 0;
+    SDL_Window* win = SDL_GL_GetCurrentWindow();
+    if (win) SDL_GL_GetDrawableSize(win, &cw, &ch);
+    int s = (ch + 479) / 480;
+    return s < 1 ? 1 : (s > 4 ? 4 : s);
+}
+
 static WLine wlineMake(const WFont* f, const char* utf8, int len)
 {
     WLine out = { 0, 0, 0 };
     if (!f->ok || !utf8 || len <= 0) return out;
     float sc = stbtt_ScaleForMappingEmToPixels(&f->info, (float)f->size);
+    int S = wtextSuper();
+    float scS = sc * (float)S;
     char tmp[1536];
     if (len > (int)sizeof(tmp) - 1) len = (int)sizeof(tmp) - 1;
     memcpy(tmp, utf8, (size_t)len); tmp[len] = 0;
@@ -166,26 +181,28 @@ static WLine wlineMake(const WFont* f, const char* utf8, int len)
         total += adv > 0 ? adv : f->size / 2;
     }
     int w = total + WTEXT_PAD * 2, h = f->size + f->size / 2 + 2;
-    unsigned char* a = (unsigned char*)calloc((size_t)w * h, 1);
-    unsigned char* rgba = (unsigned char*)malloc((size_t)w * h * 4);
+    int tw = w * S, th = h * S;
+    unsigned char* a = (unsigned char*)calloc((size_t)tw * th, 1);
+    unsigned char* rgba = (unsigned char*)malloc((size_t)tw * th * 4);
     if (!a || !rgba) { free(a); free(rgba); return out; }
     int pen = WTEXT_PAD;
     for (const unsigned char* p = (const unsigned char*)tmp; *p; ) {
-        int cp = utf8Next(&p), x0, y0, x1, y1;
+        int cp = utf8Next(&p), x0, y0, x1, y1, sx0, sy0, sx1, sy1;
         stbtt_GetCodepointBitmapBox(&f->info, cp, sc, sc, &x0, &y0, &x1, &y1);
-        int gw = x1 - x0, gh = y1 - y0;
-        int ox = pen + x0, oy = f->size + y0;       /* topo do glifo: linha de base (size) + y0 */
-        if (gw > 0 && gh > 0 && ox >= 0 && oy >= 0 && ox + gw <= w && oy + gh <= h)
-            stbtt_MakeCodepointBitmap(&f->info, a + (size_t)oy * w + ox, gw, gh, w, sc, sc, cp);
-        int adv = gw + x0;
+        stbtt_GetCodepointBitmapBox(&f->info, cp, scS, scS, &sx0, &sy0, &sx1, &sy1);
+        int gw = sx1 - sx0, gh = sy1 - sy0;
+        int ox = pen * S + sx0, oy = f->size * S + sy0;   /* topo do glifo: linha de base (size) + y0 */
+        if (gw > 0 && gh > 0 && ox >= 0 && oy >= 0 && ox + gw <= tw && oy + gh <= th)
+            stbtt_MakeCodepointBitmap(&f->info, a + (size_t)oy * tw + ox, gw, gh, tw, scS, scS, cp);
+        int adv = (x1 - x0) + x0;
         pen += adv > 0 ? adv : f->size / 2;
     }
-    for (int i = 0; i < w * h; i++) { rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = 255; rgba[i * 4 + 3] = a[i]; }
+    for (int i = 0; i < tw * th; i++) { rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = 255; rgba[i * 4 + 3] = a[i]; }
     GLuint tex = 0;
     glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
